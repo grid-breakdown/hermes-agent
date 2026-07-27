@@ -21034,6 +21034,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _progress_len_fn = adapter.message_len_fn_for_chat(source.chat_id)
                 except Exception:
                     pass
+            try:
+                _adapter_progress_limit = getattr(adapter, "PROGRESS_MESSAGE_LENGTH", None)
+                if _adapter_progress_limit:
+                    _raw_progress_limit = int(_adapter_progress_limit)
+            except Exception:
+                pass
             # Leave a little room for platform quirks / formatting.  For tiny
             # test adapters keep the limit usable instead of clamping to 500+.
             _PROGRESS_TEXT_LIMIT = max(

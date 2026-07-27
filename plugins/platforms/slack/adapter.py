@@ -868,7 +868,10 @@ class SlackAdapter(BasePlatformAdapter):
       - Typing indicators (not natively supported by Slack bots)
     """
 
-    MAX_MESSAGE_LENGTH = 39000  # Slack API allows 40,000 chars; leave margin
+    MAX_MESSAGE_LENGTH = 39000  # Slack postMessage allows ~40,000 chars; leave margin
+    MAX_EDIT_TEXT_LENGTH = 4000  # chat.update(text=...) rejects 4,001+ chars in practice
+    SLACK_BLOCK_TEXT_LIMIT = 3000
+    SLACK_MESSAGE_BLOCK_LIMIT = 50
     supports_code_blocks = True  # Slack mrkdwn renders fenced code blocks
     # Slack's typing indicator is a text status line (assistant.threads
     # .setStatus), so the gateway feeds it live per-tool phrases.
@@ -1017,6 +1020,42 @@ class SlackAdapter(BasePlatformAdapter):
         # commands that arrived without a workspace id.
         # Each value: {"response_url": str, "ts": float}
         self._slash_command_contexts: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        self._block_edit_enabled = self._coerce_bool(
+            self.config.extra.get("render_long_edits_as_blocks"),
+            default=self._coerce_bool(
+                self.config.extra.get("block_edits"),
+                default=self._coerce_bool(os.getenv("SLACK_BLOCK_EDITS"), default=False),
+            ),
+        )
+        self._block_edit_threshold = self._coerce_positive_int(
+            self.config.extra.get("block_edit_threshold")
+            or os.getenv("SLACK_BLOCK_EDIT_THRESHOLD"),
+            3500,
+        )
+        self._block_section_char_limit = min(
+            self.SLACK_BLOCK_TEXT_LIMIT,
+            self._coerce_positive_int(
+                self.config.extra.get("block_section_char_limit")
+                or os.getenv("SLACK_BLOCK_SECTION_CHAR_LIMIT"),
+                2900,
+            ),
+        )
+        self._block_max_sections = min(
+            self.SLACK_MESSAGE_BLOCK_LIMIT,
+            self._coerce_positive_int(
+                self.config.extra.get("block_max_sections")
+                or os.getenv("SLACK_BLOCK_MAX_SECTIONS"),
+                self.SLACK_MESSAGE_BLOCK_LIMIT,
+            ),
+        )
+        # Gateway tool-progress rollover reads this instance attribute when
+        # present. Text-only Slack edits are capped at 4,000 chars, while Block
+        # Kit edits can keep much longer progress visible in one mutable message.
+        self.PROGRESS_MESSAGE_LENGTH = (
+            self._block_section_char_limit * self._block_max_sections
+            if self._block_edit_enabled
+            else self.MAX_EDIT_TEXT_LENGTH
+        )
         # Socket Mode resilience: track runtime connection state so we can
         # self-heal when Slack silently drops the websocket.
         self._app_token: Optional[str] = None
@@ -1034,6 +1073,63 @@ class SlackAdapter(BasePlatformAdapter):
         # Allow at least this long after (re)connect before treating a missing
         # first ping/pong as evidence of a wedged transport.
         self._socket_first_ping_grace_s = 60.0
+
+    @staticmethod
+    def _coerce_bool(value: Any, *, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"1", "true", "yes", "on", "y"}
+
+    @staticmethod
+    def _coerce_positive_int(value: Any, default: int) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed > 0 else default
+
+    def _slack_block_text_chunks(self, text: str) -> List[str]:
+        """Split formatted Slack mrkdwn into section-sized chunks."""
+        limit = max(1, min(self._block_section_char_limit, self.SLACK_BLOCK_TEXT_LIMIT))
+        max_sections = max(1, min(self._block_max_sections, self.SLACK_MESSAGE_BLOCK_LIMIT))
+        chunks: List[str] = []
+        remaining = text or " "
+        while remaining and len(chunks) < max_sections:
+            if len(remaining) <= limit:
+                chunks.append(remaining)
+                remaining = ""
+                break
+            split_at = remaining.rfind("\n", 0, limit + 1)
+            if split_at < max(limit // 2, 1):
+                split_at = remaining.rfind(" ", 0, limit + 1)
+            if split_at < max(limit // 2, 1):
+                split_at = limit
+            chunk = remaining[:split_at].rstrip() or remaining[:limit]
+            chunks.append(chunk)
+            remaining = remaining[len(chunk):].lstrip("\n ")
+        if remaining and chunks:
+            suffix = "\n… _truncated; open Hermes logs for full output_"
+            budget = max(1, limit - len(suffix))
+            chunks[-1] = chunks[-1][:budget].rstrip() + suffix
+        return chunks or [" "]
+
+    def _slack_blocks_for_text(self, text: str) -> List[Dict[str, Any]]:
+        return [
+            {"type": "section", "text": {"type": "mrkdwn", "text": chunk}}
+            for chunk in self._slack_block_text_chunks(text)
+        ]
+
+    def _should_use_blocks_for_edit(self, formatted: str) -> bool:
+        return bool(self._block_edit_enabled and len(formatted) > self._block_edit_threshold)
+
+    def _edit_fallback_text(self, formatted: str) -> str:
+        first_line = (formatted or "Hermes update").strip().splitlines()[0:1]
+        preview = first_line[0] if first_line else "Hermes update"
+        if len(preview) > 180:
+            preview = preview[:177].rstrip() + "…"
+        return preview or "Hermes update"
 
     async def _close_workspace_clients(self) -> None:
         """Close any Slack SDK clients that may own aiohttp sessions."""
@@ -2727,22 +2823,27 @@ class SlackAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="Not connected")
         try:
             formatted = self.format_message(content)
-            # Slack's chat.update has the same ~40k char limit as postMessage.
-            # Unlike send() we can't split into multiple messages (we're
-            # editing an existing one), so truncate to fit — an oversized
-            # payload fails the whole edit with ``msg_too_long``.
-            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-            formatted = chunks[0] if chunks else formatted
+            use_block_edit = self._should_use_blocks_for_edit(formatted)
+            if use_block_edit:
+                edit_text = self._edit_fallback_text(formatted)
+            else:
+                # Slack ``chat.update(text=...)`` rejects plain text payloads
+                # above roughly 4,000 chars in this workspace. Unlike send() we
+                # cannot split an edit into multiple messages, so cap text-only
+                # updates conservatively to keep progress editing in-place.
+                chunks = self.truncate_message(formatted, self.MAX_EDIT_TEXT_LENGTH)
+                edit_text = chunks[0] if chunks else formatted
             update_kwargs: Dict[str, Any] = {
                 "channel": chat_id,
                 "ts": message_id,
-                "text": formatted,
+                "text": edit_text,
             }
-            # Only render Block Kit on the FINAL edit. Intermediate streaming
-            # edits stay plain mrkdwn — re-deriving a full block layout on every
-            # progressive flush would be wasteful and jittery. ``text`` is kept
-            # as the fallback either way.
-            if finalize:
+            if use_block_edit:
+                update_kwargs["blocks"] = self._slack_blocks_for_text(formatted)
+            elif finalize:
+                # Existing opt-in final-response Block Kit rendering remains a
+                # formatting enhancement for non-long edits. Long edits use the
+                # progress-safe section-block path above regardless of finalize.
                 blocks = self._maybe_blocks(content)
                 if blocks:
                     update_kwargs["blocks"] = blocks
@@ -9008,6 +9109,18 @@ def _apply_yaml_config(yaml_cfg: dict, slack_cfg: dict) -> dict | None:
     rtt = slack_cfg.get("reaction_trigger_target")
     if rtt is not None and not os.getenv("SLACK_REACTION_TRIGGER_TARGET"):
         os.environ["SLACK_REACTION_TRIGGER_TARGET"] = str(rtt)
+
+    block_env_map = {
+        "render_long_edits_as_blocks": "SLACK_BLOCK_EDITS",
+        "block_edits": "SLACK_BLOCK_EDITS",
+        "block_edit_threshold": "SLACK_BLOCK_EDIT_THRESHOLD",
+        "block_section_char_limit": "SLACK_BLOCK_SECTION_CHAR_LIMIT",
+        "block_max_sections": "SLACK_BLOCK_MAX_SECTIONS",
+    }
+    for cfg_key, env_key in block_env_map.items():
+        if cfg_key in slack_cfg and not os.getenv(env_key):
+            value = slack_cfg[cfg_key]
+            os.environ[env_key] = str(value).lower() if isinstance(value, bool) else str(value)
 
     if "disable_dms" in slack_cfg and not os.getenv("SLACK_DISABLE_DMS"):
         os.environ["SLACK_DISABLE_DMS"] = str(slack_cfg["disable_dms"]).lower()
